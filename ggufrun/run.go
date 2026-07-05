@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/gguf-run/gguf-run/ggufrun/llama"
@@ -16,8 +17,16 @@ func Run(modelPath string, opts *RunOptions) error {
 	}
 	defer llama.Close()
 
+	// Load backends BEFORE llama_backend_init to avoid symbol duplication issues
+	loadBackendPlugins()
 	if llama.LlamaBackendInit != nil {
 		llama.LlamaBackendInit()
+	}
+	if llama.LlamaBackendRegCount != nil {
+		fmt.Fprintf(os.Stderr, "\033[33m==>\033[0m After backend init: reg_count=%d\n", llama.LlamaBackendRegCount())
+	}
+	if llama.LlamaBackendRegCount != nil {
+		fmt.Fprintf(os.Stderr, "\033[33m==>\033[0m After load plugins: reg_count=%d\n", llama.LlamaBackendRegCount())
 	}
 	defer func() {
 		if llama.LlamaBackendFree != nil {
@@ -78,6 +87,7 @@ func RunServer(modelPath, addr string, opts *ServerOptions) error {
 	if llama.LlamaBackendInit != nil {
 		llama.LlamaBackendInit()
 	}
+	loadBackendPlugins()
 	defer func() {
 		if llama.LlamaBackendFree != nil {
 			llama.LlamaBackendFree()
@@ -204,6 +214,66 @@ func runInteractive(ctx *llama.Context, opts *RunOptions) error {
 	}
 
 	return nil
+}
+
+// backendCandidates returns possible paths for the CPU backend .so.
+func backendCandidates(libDir string) []string {
+	backends := []string{"libggml-cpu-x64.so", "libggml-cpu-haswell.so", "libggml-cpu-alderlake.so", "libggml-cpu-sandybridge.so"}
+	var paths []string
+	for _, name := range backends {
+		paths = append(paths,
+			filepath.Join(libDir, name),
+			filepath.Join(libDir, "usr", "lib", "llama.cpp", name),
+		)
+	}
+	return paths
+}
+
+// loadBackendPlugins loads backend plugin .so files from the library directory.
+func loadBackendPlugins() {
+	// First try the GGML_BACKEND_PATH env var (b9672+ native support)
+	if env := os.Getenv("GGML_BACKEND_PATH"); env == "" {
+		libDir := llama.LibDir()
+		if libDir != "" {
+			for _, candidate := range backendCandidates(libDir) {
+				if _, err := os.Stat(candidate); err == nil {
+					os.Setenv("GGML_BACKEND_PATH", candidate)
+					break
+				}
+			}
+		}
+	}
+
+	if llama.LlamaBackendLoadAllFromPath != nil {
+		libDir := llama.LibDir()
+		if libDir == "" {
+			return
+		}
+		cDir := append([]byte(libDir), 0)
+		llama.LlamaBackendLoadAllFromPath(&cDir[0])
+		if llama.LlamaBackendRegCount != nil {
+			fmt.Fprintf(os.Stderr, "\033[32m==>\033[0m After load: reg_count=%d\n", llama.LlamaBackendRegCount())
+		}
+		if llama.LlamaBackendDevCount != nil {
+			fmt.Fprintf(os.Stderr, "\033[32m==>\033[0m After load: dev_count=%d\n", llama.LlamaBackendDevCount())
+		}
+		return
+	}
+
+	if llama.LlamaBackendLoad != nil {
+		libDir := llama.LibDir()
+		if libDir != "" {
+			for _, cpuPath := range backendCandidates(libDir) {
+				if _, err := os.Stat(cpuPath); err != nil {
+					continue
+				}
+				cPath := append([]byte(cpuPath), 0)
+				reg := llama.LlamaBackendLoad(&cPath[0])
+				fmt.Fprintf(os.Stderr, "\033[33m==>\033[0m Direct ggml_backend_load result: %v\n", reg)
+				break
+			}
+		}
+	}
 }
 
 func runSingleShot(ctx *llama.Context, opts *RunOptions) error {

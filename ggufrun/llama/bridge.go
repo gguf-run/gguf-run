@@ -2,6 +2,9 @@ package llama
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -26,10 +29,12 @@ var (
 	LlamaModelLoadFromFileAddr uintptr
 	LlamaInitFromModelAddr     uintptr
 	LlamaDecodeAddr            uintptr
+	LlamaTokenizeAddr          uintptr
 
 	// Model management
 	LlamaModelLoadFromFile func(path *byte, params unsafe.Pointer) uintptr
 	LlamaModelFree         func(model uintptr)
+	LlamaModelGetVocab     func(model uintptr) uintptr
 	LlamaModelDesc         func(model uintptr, buf *byte, bufSize uint64) int32
 	LlamaModelSize         func(model uintptr) uint64
 	LlamaModelNVocab       func(model uintptr) int32
@@ -44,10 +49,10 @@ var (
 	LlamaNSeqMax       func(ctx uintptr) uint32
 	LlamaGetModel      func(ctx uintptr) uintptr
 
-	// Tokenization
-	LlamaTokenize     func(model uintptr, text *byte, textLen int32, tokens *int32, nTokens int32, addBos bool, special bool) int32
-	LlamaTokenToPiece func(model uintptr, token int32, buf *byte, length int32, lstrip int32, special bool) int32
-	LlamaDetokenize   func(ctx uintptr, tokens *int32, nTokens int32, text *byte, textLenMax int32, removeSpecials bool, unparseSpecials bool) int32
+	// Tokenization (bool params as int32 to avoid purego ABI issues)
+	LlamaTokenize     func(model uintptr, text *byte, textLen int32, tokens *int32, nTokens int32, addBos int32, special int32) int32
+	LlamaTokenToPiece func(model uintptr, token int32, buf *byte, length int32, lstrip int32, special int32) int32
+	LlamaDetokenize   func(ctx uintptr, tokens *int32, nTokens int32, text *byte, textLenMax int32, removeSpecials int32, unparseSpecials int32) int32
 
 	// Special tokens
 	LlamaTokenBos  func(model uintptr) int32
@@ -79,18 +84,22 @@ var (
 	LlamaGetLogitsIth func(ctx uintptr, i int32) *float32
 
 	// Backend
-	LlamaBackendInit       func()
-	LlamaBackendFree       func()
-	LlamaSupportsMMap      func() bool
-	LlamaSupportsMLock     func() bool
-	LlamaSupportsGPUOffload func() bool
+	LlamaBackendInit            func()
+	LlamaBackendFree            func()
+	LlamaSupportsMMap           func() int32
+	LlamaSupportsMLock          func() int32
+	LlamaSupportsGPUOffload     func() int32
+	LlamaBackendLoad            func(path *byte) uintptr
+	LlamaBackendLoadAllFromPath func(path *byte)
+	LlamaBackendRegCount        func() uint64
+	LlamaBackendDevCount        func() uint64
 )
 
 // Sizes of C structs for allocation.
 const (
-	SizeofLlamaModelParams   = 80
+	SizeofLlamaModelParams   = 72
 	SizeofLlamaContextParams = 160
-	SizeofLlamaBatch         = 48
+	SizeofLlamaBatch         = 56
 )
 
 // tryRegister binds a function pointer to a named symbol, returning false if
@@ -120,6 +129,7 @@ func RegisterFunctions() error {
 	// Model management
 	LlamaModelLoadFromFileAddr, _ = tryRegister(handle, &LlamaModelLoadFromFile, "llama_model_load_from_file", "llama_load_model_from_file")
 	tryRegister(handle, &LlamaModelFree, "llama_model_free", "llama_free_model")
+	tryRegister(handle, &LlamaModelGetVocab, "llama_model_get_vocab")
 	tryRegister(handle, &LlamaModelDesc, "llama_model_desc")
 	tryRegister(handle, &LlamaModelSize, "llama_model_size")
 	tryRegister(handle, &LlamaModelNVocab, "llama_model_n_vocab", "llama_n_vocab")
@@ -135,7 +145,7 @@ func RegisterFunctions() error {
 	tryRegister(handle, &LlamaGetModel, "llama_get_model")
 
 	// Tokenization
-	tryRegister(handle, &LlamaTokenize, "llama_tokenize")
+	LlamaTokenizeAddr, _ = tryRegister(handle, &LlamaTokenize, "llama_tokenize")
 	tryRegister(handle, &LlamaTokenToPiece, "llama_token_to_piece")
 	tryRegister(handle, &LlamaDetokenize, "llama_detokenize")
 
@@ -175,6 +185,25 @@ func RegisterFunctions() error {
 	tryRegister(handle, &LlamaSupportsMLock, "llama_supports_mlock")
 	tryRegister(handle, &LlamaSupportsGPUOffload, "llama_supports_gpu_offload")
 
+	// ggml backend functions MUST be registered from libggml.so's handle,
+	// not libllama.so's handle, because both libraries have independent copies
+	// of the backend registry (function-local static in get_reg()).
+	// Internal C calls in libllama.so resolve through the PLT to libggml.so's
+	// copies, so we must update libggml.so's state.
+	ggmlHandle := openGgmlLib()
+	if ggmlHandle != 0 {
+		tryRegister(ggmlHandle, &LlamaBackendLoad, "ggml_backend_load")
+		tryRegister(ggmlHandle, &LlamaBackendLoadAllFromPath, "ggml_backend_load_all_from_path")
+		tryRegister(ggmlHandle, &LlamaBackendRegCount, "ggml_backend_reg_count")
+		tryRegister(ggmlHandle, &LlamaBackendDevCount, "ggml_backend_dev_count")
+	} else {
+		// Fallback: try from libllama handle
+		tryRegister(handle, &LlamaBackendLoad, "ggml_backend_load")
+		tryRegister(handle, &LlamaBackendLoadAllFromPath, "ggml_backend_load_all_from_path")
+		tryRegister(handle, &LlamaBackendRegCount, "ggml_backend_reg_count")
+		tryRegister(handle, &LlamaBackendDevCount, "ggml_backend_dev_count")
+	}
+
 	return nil
 }
 
@@ -193,4 +222,29 @@ func checkRequired(fns ...any) {
 			panic("gguf-run: required llama.cpp function not available in loaded library")
 		}
 	}
+}
+
+// openGgmlLib opens libggml.so from the same directory as libllama.so.
+// Returns 0 if the library can't be opened (callers should fall back).
+func openGgmlLib() uintptr {
+	libDir := LibDir()
+	if libDir == "" {
+		return 0
+	}
+	// Try common names for libggml
+	names := []string{"libggml.so", "libggml.so.0", "libggml.so.0.14.0"}
+	if runtime.GOOS == "darwin" {
+		names = []string{"libggml.dylib"}
+	}
+	for _, name := range names {
+		path := filepath.Join(libDir, name)
+		if _, err := os.Stat(path); err != nil {
+			continue
+		}
+		handle, err := purego.Dlopen(path, purego.RTLD_NOW|purego.RTLD_GLOBAL)
+		if err == nil {
+			return handle
+		}
+	}
+	return 0
 }

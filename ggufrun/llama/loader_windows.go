@@ -117,6 +117,17 @@ func cacheDir() (string, error) {
 	return dir, nil
 }
 
+// LibDir returns the directory containing the loaded library, or empty string
+// if the library is not loaded.
+func LibDir() string {
+	libMutex.Lock()
+	defer libMutex.Unlock()
+	if libPath == "" {
+		return ""
+	}
+	return filepath.Dir(libPath)
+}
+
 // Close unloads the library.
 func Close() error {
 	libMutex.Lock()

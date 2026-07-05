@@ -144,8 +144,10 @@ func initTypes() {
 			nil,
 		}
 		cModelParamsType = ffiType{
-			Typ:      ffiTypeStruct,
-			Elements: unsafe.Pointer(&modelParamElems[0]),
+			Size:      72,
+			Alignment: 8,
+			Typ:       ffiTypeStruct,
+			Elements:  unsafe.Pointer(&modelParamElems[0]),
 		}
 
 		contextParamElems = []*ffiType{
@@ -165,8 +167,10 @@ func initTypes() {
 			nil,
 		}
 		cContextParamsType = ffiType{
-			Typ:      ffiTypeStruct,
-			Elements: unsafe.Pointer(&contextParamElems[0]),
+			Size:      160,
+			Alignment: 8,
+			Typ:       ffiTypeStruct,
+			Elements:  unsafe.Pointer(&contextParamElems[0]),
 		}
 
 		batchElems = []*ffiType{
@@ -180,8 +184,10 @@ func initTypes() {
 			nil,
 		}
 		cBatchType = ffiType{
-			Typ:      ffiTypeStruct,
-			Elements: unsafe.Pointer(&batchElems[0]),
+			Size:      56,
+			Alignment: 8,
+			Typ:       ffiTypeStruct,
+			Elements:  unsafe.Pointer(&batchElems[0]),
 		}
 	})
 }

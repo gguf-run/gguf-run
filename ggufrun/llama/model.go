@@ -2,13 +2,16 @@ package llama
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"unsafe"
+
 )
 
 // Model represents a loaded GGUF model.
 type Model struct {
 	handle uintptr
+	vocab  uintptr // cached vocab handle (b9672+)
 }
 
 // LoadModel loads a GGUF model from the given path.
@@ -23,8 +26,10 @@ func LoadModel(path string) (*Model, error) {
 	pathBytes := append([]byte(path), 0)
 
 	params := CModelParams{
-		NGpuLayers: -1, // all layers
-		MainGpu:   -1, // no preference
+		NGpuLayers:    -1, // all layers
+		MainGpu:       -1, // no preference
+		UseMmap:       true,
+		UseExtraBufts: true,
 	}
 
 	handle, err := LoadModelFFI(&pathBytes[0], &params)
@@ -32,7 +37,11 @@ func LoadModel(path string) (*Model, error) {
 		return nil, fmt.Errorf("failed to load model from %s: %w", path, err)
 	}
 
-	return &Model{handle: handle}, nil
+	m := &Model{handle: handle}
+	if LlamaModelGetVocab != nil {
+		m.vocab = LlamaModelGetVocab(handle)
+	}
+	return m, nil
 }
 
 // Free releases the model resources.
@@ -92,21 +101,47 @@ func (m *Model) Info() ModelInfo {
 	return info
 }
 
+// vocabHandle returns the vocab pointer to use for vocab-based API calls.
+// In b9672+, llama_tokenize and related functions take (const struct llama_vocab *)
+// instead of (const struct llama_model *). This helper returns the cached vocab
+// handle if available, falling back to the model handle for older library versions.
+func (m *Model) vocabHandle() uintptr {
+	if m.vocab != 0 {
+		return m.vocab
+	}
+	return m.handle
+}
+
 // Tokenize converts text to tokens.
 func (m *Model) Tokenize(text string, addBos, special bool) ([]int32, error) {
-	if LlamaTokenize == nil {
-		return nil, fmt.Errorf("llama_tokenize not available in this library version")
+	if m.handle == 0 {
+		return nil, fmt.Errorf("model not loaded")
 	}
 
 	maxTokens := int32(len(text)/2 + 10)
 	tokens := make([]int32, maxTokens)
 
 	textBytes := append([]byte(text), 0)
-	n := LlamaTokenize(m.handle, &textBytes[0], int32(len(textBytes)-1), &tokens[0], maxTokens, addBos, special)
+	addBosInt := int32(0)
+	if addBos {
+		addBosInt = 1
+	}
+	specialInt := int32(0)
+	if special {
+		specialInt = 1
+	}
+
+	n := LlamaTokenize(m.vocabHandle(),
+		&textBytes[0],
+		int32(len(textBytes)-1),
+		&tokens[0],
+		maxTokens,
+		addBosInt,
+		specialInt,
+	)
 	if n < 0 {
 		return nil, fmt.Errorf("tokenize failed")
 	}
-
 	return tokens[:n], nil
 }
 
@@ -121,7 +156,11 @@ func (m *Model) TokenToPiece(token int32, lstrip, special bool) string {
 	if lstrip {
 		lstripInt = 1
 	}
-	n := LlamaTokenToPiece(m.handle, token, &buf[0], 256, lstripInt, special)
+	specialInt := int32(0)
+	if special {
+		specialInt = 1
+	}
+	n := LlamaTokenToPiece(m.vocabHandle(), token, &buf[0], 256, lstripInt, specialInt)
 	if n <= 0 {
 		return ""
 	}
@@ -131,49 +170,49 @@ func (m *Model) TokenToPiece(token int32, lstrip, special bool) string {
 // Special token getters.
 func (m *Model) TokenBOS() int32 {
 	if LlamaTokenBos != nil {
-		return LlamaTokenBos(m.handle)
+		return LlamaTokenBos(m.vocabHandle())
 	}
 	return 1
 }
 
 func (m *Model) TokenEOS() int32 {
 	if LlamaTokenEos != nil {
-		return LlamaTokenEos(m.handle)
+		return LlamaTokenEos(m.vocabHandle())
 	}
 	return 2
 }
 
 func (m *Model) TokenEOT() int32 {
 	if LlamaTokenEot != nil {
-		return LlamaTokenEot(m.handle)
+		return LlamaTokenEot(m.vocabHandle())
 	}
 	return -1
 }
 
 func (m *Model) TokenNL() int32 {
 	if LlamaTokenNl != nil {
-		return LlamaTokenNl(m.handle)
+		return LlamaTokenNl(m.vocabHandle())
 	}
 	return 13
 }
 
 func (m *Model) TokenSEP() int32 {
 	if LlamaTokenSep != nil {
-		return LlamaTokenSep(m.handle)
+		return LlamaTokenSep(m.vocabHandle())
 	}
 	return -1
 }
 
 func (m *Model) TokenPAD() int32 {
 	if LlamaTokenPad != nil {
-		return LlamaTokenPad(m.handle)
+		return LlamaTokenPad(m.vocabHandle())
 	}
 	return -1
 }
 
 func (m *Model) TokenMASK() int32 {
 	if LlamaTokenMask != nil {
-		return LlamaTokenMask(m.handle)
+		return LlamaTokenMask(m.vocabHandle())
 	}
 	return -1
 }
@@ -211,7 +250,7 @@ func (c *Context) Generate(opts GenerateOptions) (string, error) {
 	}
 	eosToken := model.TokenEOS()
 
-	// 1. Tokenize prompt
+	fmt.Fprintf(os.Stderr, "\033[33m==>\033[0m Tokenizing prompt...\n")
 	promptTokens, err := c.tokenize(opts.Prompt)
 	if err != nil {
 		return "", fmt.Errorf("tokenize: %w", err)
@@ -219,13 +258,24 @@ func (c *Context) Generate(opts GenerateOptions) (string, error) {
 	if len(promptTokens) == 0 {
 		return "", fmt.Errorf("empty prompt")
 	}
+	fmt.Fprintf(os.Stderr, "\033[33m==>\033[0m Tokenized to %d tokens\n", len(promptTokens))
 
-	// 2. Prefill: decode all prompt tokens at once
+	fmt.Fprintf(os.Stderr, "\033[33m==>\033[0m Running prefill...\n")
 	{
 		batch := buildBatch(promptTokens, true)
 		if _, err := DecodeFFI(c.handle, &batch); err != nil {
 			return "", fmt.Errorf("prefill: %w", err)
 		}
+	}
+
+	fmt.Fprintf(os.Stderr, "\033[33m==>\033[0m Reading logits after prefill...\n")
+	logitsPtr := c.getLogitsIth(0)
+	if logitsPtr != nil {
+		logits := unsafe.Slice(logitsPtr, nVocab)
+		_ = logits
+		fmt.Fprintf(os.Stderr, "\033[33m==>\033[0m Sample logits[0:5]: %v\n", logits[:5])
+	} else {
+		fmt.Fprintf(os.Stderr, "\033[33m==>\033[0m logitsPtr is NIL after prefill\n")
 	}
 
 	// 3. Generation loop
@@ -238,6 +288,7 @@ func (c *Context) Generate(opts GenerateOptions) (string, error) {
 	}
 
 	for i := int32(0); i < maxTokens; i++ {
+		fmt.Fprintf(os.Stderr, "\033[33m==>\033[0m Step %d: getLogitsIth...\n", i)
 		logitsPtr := c.getLogitsIth(0)
 		if logitsPtr == nil {
 			return output.String(), fmt.Errorf("nil logits at step %d", i)
@@ -247,10 +298,14 @@ func (c *Context) Generate(opts GenerateOptions) (string, error) {
 		nextToken := sampleToken(logits, opts.Temperature, opts.TopK,
 			lastTokens, opts.RepeatPenalty)
 
+		fmt.Fprintf(os.Stderr, "\033[33m==>\033[0m Step %d: nextToken=%d\n", i, nextToken)
+
 		if nextToken == eosToken && !opts.IgnoreEOS {
+			fmt.Fprintf(os.Stderr, "\033[33m==>\033[0m EOS reached\n")
 			break
 		}
 
+		fmt.Fprintf(os.Stderr, "\033[33m==>\033[0m Step %d: TokenToPiece...\n", i)
 		piece := model.TokenToPiece(nextToken, false, false)
 		output.WriteString(piece)
 		if opts.Callback != nil {
@@ -267,6 +322,7 @@ func (c *Context) Generate(opts GenerateOptions) (string, error) {
 			lastTokens = lastTokens[1:]
 		}
 
+		fmt.Fprintf(os.Stderr, "\033[33m==>\033[0m Step %d: DecodeFFI next token...\n", i)
 		batch := buildSingleTokenBatch(nextToken, pos)
 		pos++
 		if _, err := DecodeFFI(c.handle, &batch); err != nil {
