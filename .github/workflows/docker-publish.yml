@@ -1,8 +1,9 @@
 name: Publish Docker image
 
+# Publish only on SemVer tags pushed to main (GHW release flow:
+# merge development -> main via release PR, then tag vMAJOR.MINOR.PATCH).
 on:
   push:
-    branches: [main]
     tags: ['v*']
 
 jobs:
@@ -28,7 +29,7 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=latest,enable=${{ github.ref_type == 'tag' }}
 
       - uses: docker/build-push-action@v6
         with:
