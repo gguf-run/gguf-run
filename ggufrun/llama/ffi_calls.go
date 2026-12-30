@@ -1,6 +1,7 @@
 package llama
 
 import (
+	"encoding/binary"
 	"fmt"
 	"runtime"
 	"sync"
@@ -27,66 +28,30 @@ type ffiCif struct {
 	Flags    uint32
 }
 
-// CModelParams matches the C struct llama_model_params from b9564.
-type CModelParams struct {
-	Devices               uintptr
-	TensorBuftOverrides   uintptr
-	NGpuLayers            int32
-	SplitMode             int32
-	MainGpu               int32
-	TensorSplit           uintptr
-	ProgressCallback      uintptr
-	ProgressCallbackUserData uintptr
-	KVOverrides           uintptr
-	VocabOnly             bool
-	UseMmap               bool
-	UseDirectIo           bool
-	UseMlock              bool
-	CheckTensors          bool
-	UseExtraBufts         bool
-	NoHost                bool
-	NoAlloc               bool
-}
-
-// CContextParams matches the C struct llama_context_params from b9564.
-type CContextParams struct {
-	NCtx           uint32
-	NBatch         uint32
-	NUBatch        uint32
-	NSeqMax        uint32
-	NRSSeq         uint32
-	NOutputsMax    uint32
-	NThreads       int32
-	NThreadsBatch  int32
-	CtxType        int32
-	RopeScalingType int32
-	PoolingType    int32
-	AttentionType  int32
-	FlashAttnType  int32
-	RopeFreqBase   float32
-	RopeFreqScale  float32
-	YarnExtFactor  float32
-	YarnAttnFactor float32
-	YarnBetaFast   float32
-	YarnBetaSlow   float32
-	YarnOrigCtx    uint32
-	DefragThold    float32
-	CbEval         uintptr
-	CbEvalUserData uintptr
-	TypeK          int32
-	TypeV          int32
-	AbortCallback  uintptr
-	AbortCallbackData uintptr
-	Embeddings     bool
-	OffloadKQV     bool
-	NoPerf         bool
-	OpOffload      bool
-	SwaFull        bool
-	KvUnified      bool
-	Samplers       uintptr
-	NSamplers      uintptr
-	CtxOther       uintptr
-}
+// llama_model_params and llama_context_params are deliberately NOT mirrored
+// as Go structs: their layouts drift between llama.cpp releases (e.g. the
+// load_mode/lazy_mode fields and removal of the use_mmap bools in newer
+// releases; n_outputs_max_per_seq and later fields in context params).
+// Instead we obtain correctly-sized, correctly-initialized instances from
+// the library's own llama_model_default_params /
+// llama_context_default_params and pass those opaque byte buffers by value
+// through libffi, patching only fields whose offsets are stable across
+// releases (see LoadModelFFI / InitFromModelFFI).
+//
+// Byte offsets patched (verified against upstream llama.h across b9564..1.1.x
+// and by probing the installed library's default-params output):
+//   - model_params.n_gpu_layers: offset 16 (int32; preceded only by the two
+//     pointer fields devices/tensor_buft_overrides in every release)
+//   - context_params.n_ctx/n_batch/n_ubatch: offsets 0/4/8 (int32/uint32;
+//     the first three fields in every release)
+const (
+	modelParamsOpaqueBytes   = 256 // >= sizeof(llama_model_params): 72 (b9564) .. 80 (1.1.x)
+	contextParamsOpaqueBytes = 512 // >= sizeof(llama_context_params): 160 (b9672) .. 176+ (1.1.x)
+	offModelParamsNGpuLayers = 16
+	offContextParamsNCtx     = 0
+	offContextParamsNBatch   = 4
+	offContextParamsNUBatch  = 8
+)
 
 const (
 	ffiTypeVoid = iota
@@ -115,6 +80,7 @@ var (
 	ffiTypeU32Ptr     *ffiType
 	ffiTypeFloatPtr   *ffiType
 	ffiTypePointerPtr *ffiType
+	ffiTypeU64Ptr     *ffiType
 )
 
 // Composite ffi_type values for llama C structs.
@@ -133,41 +99,31 @@ var (
 	batchElems        []*ffiType
 )
 
+// makeOpaqueElems builds a nil-terminated ffi_type element list of n uint64
+// entries: a fully-covering, gap-free struct description, so libffi copies
+// the buffer byte-for-byte regardless of the library's actual struct layout.
+func makeOpaqueElems(n int) []*ffiType {
+	elems := make([]*ffiType, n+1)
+	for i := range elems {
+		elems[i] = ffiTypeU64Ptr
+	}
+	elems[n] = nil
+	return elems
+}
+
 func initTypes() {
 	initTypesOnce.Do(func() {
-		modelParamElems = []*ffiType{
-			ffiTypePointerPtr, ffiTypePointerPtr,
-			ffiTypeS32Ptr, ffiTypeS32Ptr, ffiTypeS32Ptr,
-			ffiTypePointerPtr, ffiTypePointerPtr, ffiTypePointerPtr, ffiTypePointerPtr,
-			ffiTypeU8Ptr, ffiTypeU8Ptr, ffiTypeU8Ptr, ffiTypeU8Ptr,
-			ffiTypeU8Ptr, ffiTypeU8Ptr, ffiTypeU8Ptr, ffiTypeU8Ptr,
-			nil,
-		}
+		modelParamElems = makeOpaqueElems(modelParamsOpaqueBytes / 8)
 		cModelParamsType = ffiType{
-			Size:      72,
+			Size:      modelParamsOpaqueBytes,
 			Alignment: 8,
 			Typ:       ffiTypeStruct,
 			Elements:  unsafe.Pointer(&modelParamElems[0]),
 		}
 
-		contextParamElems = []*ffiType{
-			ffiTypeU32Ptr, ffiTypeU32Ptr, ffiTypeU32Ptr, ffiTypeU32Ptr,
-			ffiTypeU32Ptr, ffiTypeU32Ptr,
-			ffiTypeS32Ptr, ffiTypeS32Ptr,
-			ffiTypeS32Ptr, ffiTypeS32Ptr, ffiTypeS32Ptr, ffiTypeS32Ptr, ffiTypeS32Ptr,
-			ffiTypeFloatPtr, ffiTypeFloatPtr, ffiTypeFloatPtr, ffiTypeFloatPtr,
-			ffiTypeFloatPtr, ffiTypeFloatPtr,
-			ffiTypeU32Ptr, ffiTypeFloatPtr,
-			ffiTypePointerPtr, ffiTypePointerPtr,
-			ffiTypeS32Ptr, ffiTypeS32Ptr,
-			ffiTypePointerPtr, ffiTypePointerPtr,
-			ffiTypeU8Ptr, ffiTypeU8Ptr, ffiTypeU8Ptr, ffiTypeU8Ptr,
-			ffiTypeU8Ptr, ffiTypeU8Ptr,
-			ffiTypePointerPtr, ffiTypePointerPtr, ffiTypePointerPtr,
-			nil,
-		}
+		contextParamElems = makeOpaqueElems(contextParamsOpaqueBytes / 8)
 		cContextParamsType = ffiType{
-			Size:      160,
+			Size:      contextParamsOpaqueBytes,
 			Alignment: 8,
 			Typ:       ffiTypeStruct,
 			Elements:  unsafe.Pointer(&contextParamElems[0]),
@@ -244,6 +200,7 @@ func loadLibffi() error {
 			{"ffi_type_uint32", &ffiTypeU32Ptr},
 			{"ffi_type_float", &ffiTypeFloatPtr},
 			{"ffi_type_pointer", &ffiTypePointerPtr},
+			{"ffi_type_uint64", &ffiTypeU64Ptr},
 		}
 		for _, tp := range typePtrs {
 			addr, err := purego.Dlsym(handle, tp.name)
@@ -259,14 +216,53 @@ func loadLibffi() error {
 	return libffiLoadErr
 }
 
+// callDefaultParams invokes a llama_*_default_params function (no arguments,
+// struct returned by value) via libffi into an opaque, oversized buffer.
+// The library's own defaults guarantee a correctly laid-out instance for
+// whatever version is loaded.
+func callDefaultParams(addr uintptr, typ *ffiType, words int) ([]uint64, error) {
+	var cif ffiCif
+	ret, _, _ := purego.SyscallN(prepCifFn,
+		uintptr(unsafe.Pointer(&cif)),
+		uintptr(ffiABI()),
+		0,
+		uintptr(unsafe.Pointer(typ)),
+		0,
+	)
+	if ret != 0 {
+		return nil, fmt.Errorf("ffi_prep_cif (default params) failed with status %d", ret)
+	}
+	buf := make([]uint64, words)
+	purego.SyscallN(callFn,
+		uintptr(unsafe.Pointer(&cif)),
+		addr,
+		uintptr(unsafe.Pointer(&buf[0])),
+		0,
+	)
+	return buf, nil
+}
+
 // LoadModelFFI calls llama_model_load_from_file with correct struct-by-value ABI.
-func LoadModelFFI(path *byte, params *CModelParams) (uintptr, error) {
+// Params come from llama_model_default_params with n_gpu_layers patched to -1
+// (all layers offloaded); remaining defaults (load mode/mmap, extra bufts,
+// split mode) are the library's own.
+func LoadModelFFI(path *byte) (uintptr, error) {
 	if LlamaModelLoadFromFileAddr == 0 {
 		return 0, fmt.Errorf("llama_model_load_from_file not available")
+	}
+	if LlamaModelDefaultParamsAddr == 0 {
+		return 0, fmt.Errorf("llama_model_default_params not available in this library version")
 	}
 	if err := loadLibffi(); err != nil {
 		return 0, fmt.Errorf("libffi: %w", err)
 	}
+
+	params, err := callDefaultParams(LlamaModelDefaultParamsAddr, &cModelParamsType, modelParamsOpaqueBytes/8)
+	if err != nil {
+		return 0, err
+	}
+	b := unsafe.Slice((*byte)(unsafe.Pointer(&params[0])), modelParamsOpaqueBytes)
+	binary.LittleEndian.PutUint32(b[offModelParamsNGpuLayers:], 0xFFFFFFFF) // n_gpu_layers = -1
 
 	var cif ffiCif
 	atypes := [2]*ffiType{ffiTypePointerPtr, &cModelParamsType}
@@ -285,7 +281,7 @@ func LoadModelFFI(path *byte, params *CModelParams) (uintptr, error) {
 	pathPtr := unsafe.Pointer(path)
 	values := [2]unsafe.Pointer{
 		unsafe.Pointer(&pathPtr),
-		unsafe.Pointer(params),
+		unsafe.Pointer(&params[0]),
 	}
 	purego.SyscallN(callFn,
 		uintptr(unsafe.Pointer(&cif)),
@@ -300,13 +296,28 @@ func LoadModelFFI(path *byte, params *CModelParams) (uintptr, error) {
 }
 
 // InitFromModelFFI calls llama_init_from_model with correct struct-by-value ABI.
-func InitFromModelFFI(model uintptr, params *CContextParams) (uintptr, error) {
+// Params come from llama_context_default_params with n_ctx/n_batch/n_ubatch
+// patched; the remaining defaults (threads, rope scaling, cache types) are
+// the library's own.
+func InitFromModelFFI(model uintptr, ctxSize uint32) (uintptr, error) {
 	if LlamaInitFromModelAddr == 0 {
 		return 0, fmt.Errorf("llama_init_from_model not available")
+	}
+	if LlamaContextDefaultParamsAddr == 0 {
+		return 0, fmt.Errorf("llama_context_default_params not available in this library version")
 	}
 	if err := loadLibffi(); err != nil {
 		return 0, fmt.Errorf("libffi: %w", err)
 	}
+
+	params, err := callDefaultParams(LlamaContextDefaultParamsAddr, &cContextParamsType, contextParamsOpaqueBytes/8)
+	if err != nil {
+		return 0, err
+	}
+	b := unsafe.Slice((*byte)(unsafe.Pointer(&params[0])), contextParamsOpaqueBytes)
+	binary.LittleEndian.PutUint32(b[offContextParamsNCtx:], ctxSize)
+	binary.LittleEndian.PutUint32(b[offContextParamsNBatch:], 512)
+	binary.LittleEndian.PutUint32(b[offContextParamsNUBatch:], 512)
 
 	var cif ffiCif
 	atypes := [2]*ffiType{ffiTypePointerPtr, &cContextParamsType}
@@ -325,7 +336,7 @@ func InitFromModelFFI(model uintptr, params *CContextParams) (uintptr, error) {
 	modelPtr := model
 	values := [2]unsafe.Pointer{
 		unsafe.Pointer(&modelPtr),
-		unsafe.Pointer(params),
+		unsafe.Pointer(&params[0]),
 	}
 	purego.SyscallN(callFn,
 		uintptr(unsafe.Pointer(&cif)),

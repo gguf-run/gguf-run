@@ -26,10 +26,12 @@ type CBatch struct {
 // Optional functions may be nil if the loaded library doesn't export them.
 var (
 	// Raw function addresses for FFI struct-by-value calls
-	LlamaModelLoadFromFileAddr uintptr
-	LlamaInitFromModelAddr     uintptr
-	LlamaDecodeAddr            uintptr
-	LlamaTokenizeAddr          uintptr
+	LlamaModelLoadFromFileAddr    uintptr
+	LlamaInitFromModelAddr        uintptr
+	LlamaDecodeAddr               uintptr
+	LlamaTokenizeAddr             uintptr
+	LlamaModelDefaultParamsAddr   uintptr
+	LlamaContextDefaultParamsAddr uintptr
 
 	// Model management
 	LlamaModelLoadFromFile func(path *byte, params unsafe.Pointer) uintptr
@@ -95,12 +97,11 @@ var (
 	LlamaBackendDevCount        func() uint64
 )
 
-// Sizes of C structs for allocation.
-const (
-	SizeofLlamaModelParams   = 72
-	SizeofLlamaContextParams = 160
-	SizeofLlamaBatch         = 56
-)
+// Size of C struct llama_batch for allocation. The model/context param
+// structs are deliberately not sized here: their layouts drift between
+// llama.cpp releases, so they are obtained from the library itself via
+// llama_model_default_params / llama_context_default_params (see ffi_calls.go).
+const SizeofLlamaBatch = 56
 
 // tryRegister binds a function pointer to a named symbol, returning false if
 // the symbol is not found (instead of panicking like purego.RegisterLibFunc).
@@ -128,6 +129,13 @@ func RegisterFunctions() error {
 
 	// Model management
 	LlamaModelLoadFromFileAddr, _ = tryRegister(handle, &LlamaModelLoadFromFile, "llama_model_load_from_file", "llama_load_model_from_file")
+	// Struct-by-value returns: capture raw addresses only (called via libffi in ffi_calls.go).
+	if addr, err := purego.Dlsym(handle, "llama_model_default_params"); err == nil {
+		LlamaModelDefaultParamsAddr = addr
+	}
+	if addr, err := purego.Dlsym(handle, "llama_context_default_params"); err == nil {
+		LlamaContextDefaultParamsAddr = addr
+	}
 	tryRegister(handle, &LlamaModelFree, "llama_model_free", "llama_free_model")
 	tryRegister(handle, &LlamaModelGetVocab, "llama_model_get_vocab")
 	tryRegister(handle, &LlamaModelDesc, "llama_model_desc")

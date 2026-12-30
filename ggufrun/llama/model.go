@@ -25,14 +25,7 @@ func LoadModel(path string) (*Model, error) {
 
 	pathBytes := append([]byte(path), 0)
 
-	params := CModelParams{
-		NGpuLayers:    -1, // all layers
-		MainGpu:       -1, // no preference
-		UseMmap:       true,
-		UseExtraBufts: true,
-	}
-
-	handle, err := LoadModelFFI(&pathBytes[0], &params)
+	handle, err := LoadModelFFI(&pathBytes[0])
 	if err != nil {
 		return nil, fmt.Errorf("failed to load model from %s: %w", path, err)
 	}
@@ -58,13 +51,7 @@ func (m *Model) NewContext(ctxSize int32) (*Context, error) {
 		return nil, fmt.Errorf("llama_init_from_model not available in this library version")
 	}
 
-	params := CContextParams{
-		NCtx:   uint32(ctxSize),
-		NBatch: 512,
-		NUBatch: 512,
-	}
-
-	handle, err := InitFromModelFFI(m.handle, &params)
+	handle, err := InitFromModelFFI(m.handle, uint32(ctxSize))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create context: %w", err)
 	}
@@ -268,8 +255,11 @@ func (c *Context) Generate(opts GenerateOptions) (string, error) {
 		}
 	}
 
+	// After prefill, only the last prompt token has logits output; index it
+	// by batch position. Subsequent single-token decode batches flag token 0.
+	logitsIdx := int32(len(promptTokens) - 1)
 	fmt.Fprintf(os.Stderr, "\033[33m==>\033[0m Reading logits after prefill...\n")
-	logitsPtr := c.getLogitsIth(0)
+	logitsPtr := c.getLogitsIth(logitsIdx)
 	if logitsPtr != nil {
 		logits := unsafe.Slice(logitsPtr, nVocab)
 		_ = logits
@@ -289,7 +279,8 @@ func (c *Context) Generate(opts GenerateOptions) (string, error) {
 
 	for i := int32(0); i < maxTokens; i++ {
 		fmt.Fprintf(os.Stderr, "\033[33m==>\033[0m Step %d: getLogitsIth...\n", i)
-		logitsPtr := c.getLogitsIth(0)
+		logitsPtr := c.getLogitsIth(logitsIdx)
+		logitsIdx = 0 // single-token batches flag token 0
 		if logitsPtr == nil {
 			return output.String(), fmt.Errorf("nil logits at step %d", i)
 		}
@@ -389,7 +380,13 @@ func sampleToken(logits []float32, temp float32, topK int32, lastTokens []int32,
 // buildBatch returns a CBatch for the given tokens.
 // If logitsLast is true, only the final token requests logit output.
 func buildBatch(tokens []int32, logitsLast bool) CBatch {
-	var nSeqID int32 = 1
+	// n_seq_id is a per-token array (one entry per token), not a single
+	// shared value: llama_decode's batch conversion reads n_seq_id[i] for
+	// every token i.
+	nSeqIDs := make([]int32, len(tokens))
+	for i := range nSeqIDs {
+		nSeqIDs[i] = 1
+	}
 	seqIDs := make([]*int32, len(tokens))
 	for i := range seqIDs {
 		var sid int32 = 0
@@ -405,7 +402,7 @@ func buildBatch(tokens []int32, logitsLast bool) CBatch {
 		Token:   &tokens[0],
 		Embd:    nil,
 		Pos:     nil,
-		NSeqId:  &nSeqID,
+		NSeqId:  &nSeqIDs[0],
 		SeqId:   &seqIDs[0],
 		Logits:  ptrOrNil(logitsArr),
 	}

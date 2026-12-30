@@ -229,6 +229,70 @@ type CContextParams struct {
 
 ---
 
+## Bug 4: Param Struct Layout Drift (b9564 → 1.1.x)
+
+### Symptom
+
+`SIGSEGV` inside `llama_model_load_from_file` when called via libffi with a
+hand-mirrored `llama_model_params` (72-byte b9564 layout) against Alpine
+`llama.cpp-libs 1.1.0`. Fault address looked like packed int32s
+(`0x10000000104`) being dereferenced as a pointer.
+
+### Root Cause
+
+`llama_model_params` and `llama_context_params` layouts drift between
+releases: `load_mode`/`lazy_mode` enums were inserted before `main_gpu`,
+the `use_mmap`/`use_mlock`/`use_direct_io` bools were removed (80 bytes in
+1.1.x), and context params gained `n_outputs_max_per_seq`, `type_act`, MoE
+cache fields, etc. (160 bytes in b9672 → 176+ in 1.1.x; sizes verified with
+guard-page probes against `llama_*_default_params`).
+
+### Fix
+
+Do not mirror these structs in Go. Obtain instances from the library's own
+`llama_model_default_params()` / `llama_context_default_params()` into
+oversized opaque buffers (256 B / 512 B), pass by value through libffi with
+a gap-free `uint64`-array `ffi_type` (byte-identical copy for any struct
+size ≤ buffer), and patch only offsets that are stable across releases:
+`n_gpu_layers` (model params @16), `n_ctx`/`n_batch`/`n_ubatch` (context
+params @0/@4/@8).
+
+---
+
+## Bug 5: `n_seq_id` Must Be a Per-Token Array
+
+### Symptom
+
+`SIGSEGV`/`SIGBUS` in `llama_batch_compat::init` during the first
+`llama_decode` (prefill), after model load, context creation, and
+tokenization all succeeded. Reproduced identically from Python ctypes,
+proving it was not a Go FFI issue.
+
+### Root Cause
+
+`buildBatch` supplied `n_seq_id` as a pointer to a single shared `int32 = 1`.
+The legacy `llama_batch` API expects an array with **one entry per token**;
+the batch conversion reads `n_seq_id[i]` for every token `i`, reading
+out-of-bounds garbage (→ garbage seq counts → crash) for multi-token
+prefills. Single-token batches were unaffected.
+
+### Fix
+
+Allocate a per-token `[]int32` initialized to 1 in `buildBatch`. Also read
+prefill logits at the last prompt token's index
+(`llama_get_logits_ith(ctx, len(prompt)-1)`) instead of index 0; subsequent
+single-token batches flag token 0.
+
+**Verified end-to-end** after these fixes (Alpine 3.25, `llama.cpp-libs
+1.1.0` + `libggml-cpu 1.1.1`, `SmolLM2-135M-Instruct-Q4_K_M.gguf`):
+`gguf-run run -p "The capital of France is"` generates coherent text
+(“ Paris.\n- The capital of France is Paris, …”). Note that a raw
+non-chat-templated prompt to an instruct model can legitimately predict
+EOS (`<|im_end|>`) as the first token — the CLI currently sends the prompt
+as-is with no chat template applied.
+
+---
+
 ## Testing Methodology
 
 All bugs were isolated and verified using Python `ctypes` calling the same
